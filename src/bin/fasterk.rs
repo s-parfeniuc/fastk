@@ -1,30 +1,20 @@
-#![allow(dead_code)]
+use fastk::{
+    create_measure_file, graph_name, parse_args, pin_current_thread, read_binary_csr,
+    write_coreness, Args, PinMode,
+};
 use parking_lot::Mutex;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
-use std::fs::File;
-use std::fs::OpenOptions;
-use std::io::BufRead;
-use std::io::BufReader;
-use std::io::Write;
+use std::io::{self, Write};
+use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-fn write_to_file(path: &str, core: Vec<u32>) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
-
-    for u in core.iter() {
-        writeln!(file, "{}", u)?;
-    }
-    Ok(())
-}
+const BATCH_SIZE: usize = 256;
+const TARGET_BATCHES_PER_THREAD: usize = 10;
 
 #[inline(always)]
 fn neighbors_slice<'a>(offsets: &'a [usize], neighbors: &'a [usize], v: usize) -> &'a [usize] {
@@ -131,7 +121,6 @@ pub mod estab {
 #[derive(Clone, Copy)]
 pub struct State {
     last_update: u16,
-    in_queue: bool,
 }
 
 pub struct InfoStore {
@@ -149,15 +138,7 @@ impl InfoStore {
             .into_boxed_slice();
 
         let info = (0..num_nodes)
-            .map(|_| {
-                (
-                    State {
-                        last_update: 0,
-                        in_queue: false,
-                    },
-                    0,
-                )
-            })
+            .map(|_| (State { last_update: 0 }, 0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
 
@@ -176,16 +157,6 @@ impl InfoStore {
     #[inline(always)]
     pub fn store_estab(&self, id: usize, (estimate, stability): (u32, i32)) {
         self.estimate_stability[id].store(estab::pack(stability, estimate), Ordering::Relaxed);
-    }
-    /// Imposta stability a -max_degree e restituisce il valore precedente.
-    /// Usato all'inizio di compute_index, per comunicare che il nodo è in fase di elaborazione.
-    pub fn fetch_and_set_stability(&self, id: usize) -> usize {
-        let prev = self.estimate_stability[id]
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(estab::set_stability(cur, -self.max_degree))
-            })
-            .expect("fatal error fetch_and_set_stability");
-        prev
     }
 
     /// Aggiorna estimate a new_est e stability a curr_stab + (new_stab - old_stab).
@@ -231,13 +202,6 @@ impl InfoStore {
     }
 
     #[inline(always)]
-    pub fn set_in_queue(&self, id: usize, val: bool) {
-        unsafe {
-            (*self.info_cell_mut(id)).0.in_queue = val;
-        }
-    }
-
-    #[inline(always)]
     pub fn set_degree(&self, id: usize, deg: u32) {
         unsafe {
             (*self.info_cell_mut(id)).1 = deg;
@@ -251,52 +215,9 @@ impl InfoStore {
         }
     }
 
-    /// Chiamato quando il nodo viene inserito in coda.
-    /// Restituisce true se il nodo deve essere effettivamente inserito in coda,
-    /// false se era già in coda o se è già stato aggiornato in questa iterazione.
-    #[inline(always)]
-    pub fn try_enqueue(&self, id: usize, iteration: usize) -> bool {
-        unsafe {
-            let p = self.info_cell_mut(id);
-            let st = &mut (*p).0;
-            if st.in_queue || st.last_update == iteration as u16 {
-                return false;
-            }
-            st.in_queue = true;
-        }
-        true
-    }
-
     /// Restituisce il grado del nodo `id`.
     pub fn degree_of(&self, id: usize) -> u32 {
         unsafe { (*self.info_cell_mut(id)).1 }
-    }
-
-    /// Chiamato quando il nodo viene estratto dalla coda.
-    /// Setta in_queue a false e last_update a iteration
-    #[inline(always)]
-    pub fn dequeue(&self, id: usize, iteration: usize) {
-        unsafe {
-            let p = self.info_cell_mut(id);
-            (*p).0.in_queue = false;
-            (*p).0.last_update = iteration as u16;
-        }
-    }
-
-    /// Decrementa stability di 'id' di 'offset', restituisce true se la stability è diventata negativa
-    #[inline(always)]
-    pub fn update_stability(&self, id: usize, offset: i32) -> bool {
-        let prev = self.estimate_stability[id]
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                let s = estab::stability(cur);
-                let ns = s.wrapping_sub(offset);
-                Some(estab::set_stability(cur, ns))
-            })
-            .expect("fatal error update_stability");
-        if estab::stability(prev) < offset {
-            return true;
-        }
-        return false;
     }
 }
 
@@ -309,7 +230,6 @@ unsafe impl Sync for InfoStore {}
 
 #[derive(Debug)]
 pub struct Batch {
-    pub prio: usize,       // livello (monolivello)
     pub edges: usize,      // somma dei gradi dei nodi
     pub nodes: Vec<usize>, // nodi (no-copy)
 }
@@ -317,10 +237,6 @@ impl Batch {
     #[inline]
     pub fn len(&self) -> usize {
         self.nodes.len()
-    }
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
     }
 }
 
@@ -364,7 +280,6 @@ impl BatchPQ {
 
         if self.buckets[prio].is_empty() {
             self.buckets[prio].push_back(Batch {
-                prio,
                 edges: deg,
                 nodes: vec![node],
             });
@@ -376,7 +291,6 @@ impl BatchPQ {
         if batch.len() >= self.budget.min_nodes {
             if batch.edges > self.budget.max_edges || batch.len() >= self.budget.max_nodes {
                 self.buckets[prio].push_back(Batch {
-                    prio,
                     edges: 0,
                     nodes: Vec::with_capacity(self.budget.max_nodes),
                 })
@@ -385,24 +299,6 @@ impl BatchPQ {
     }
     pub fn is_empty(&self) -> bool {
         self.buckets.iter().all(|q| q.is_empty())
-    }
-
-    pub fn need_merge(&self, cutoff: usize) -> bool {
-        for q in self.buckets.iter().take(cutoff.saturating_add(1)) {
-            if q.len() >= 2 {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn sync_first_non_empty(&mut self) {
-        self.first_non_empty = 0;
-        while self.first_non_empty < self.buckets.len()
-            && self.buckets[self.first_non_empty].is_empty()
-        {
-            self.first_non_empty += 1;
-        }
     }
 
     pub fn pop_batch(&mut self, cutoff: usize) -> Option<Batch> {
@@ -419,24 +315,6 @@ impl BatchPQ {
         }
         let batch = self.buckets[self.first_non_empty].pop_front();
         batch
-    }
-
-    pub fn merge_from(&mut self, other: &mut Self, cutoff: usize) {
-        // fonde la coda locale con la coda condivisa fino al livello cutoff incluso,
-        // lascia l'ultimo elemento della coda locale, perché è un batch aperto
-        self.ensure_level(cutoff);
-        other.ensure_level(cutoff);
-        for i in 0..=cutoff {
-            while other.buckets[i].len() >= 2 {
-                self.first_non_empty = self.first_non_empty.min(i);
-                self.buckets[i].push_back(other.buckets[i].pop_front().unwrap());
-            }
-            if other.buckets[i].len() == 1
-                && other.buckets[i].front().unwrap().len() > self.budget.min_nodes
-            {
-                self.buckets[i].push_back(other.buckets[i].pop_front().unwrap());
-            }
-        }
     }
 
     pub fn force_merge_from(&mut self, other: &mut Self) {
@@ -459,28 +337,6 @@ impl BatchPQ {
             cutoff += 1;
         }
         cutoff
-    }
-
-    pub fn estimate_cutoff_relative(
-        &self,
-        target_batches_per_subiter: usize,
-        last_cutoff: usize,
-    ) -> usize {
-        let mut cutoff = last_cutoff;
-        let mut sum = 0;
-
-        while sum < target_batches_per_subiter && cutoff < self.buckets.len() {
-            sum += self.buckets[cutoff].len();
-            cutoff += 1;
-        }
-        cutoff
-    }
-
-    pub fn length(&self) -> usize {
-        self.buckets.iter().map(|q| q.len()).sum()
-    }
-    pub fn batches_in_queue(&self) -> usize {
-        self.buckets.iter().map(|q| q.iter().len()).sum()
     }
 }
 
@@ -512,19 +368,6 @@ impl DualPQLocal {
     pub fn flip(&mut self) {
         self.cur ^= 1;
     }
-
-    #[inline]
-    pub fn merge_to_next(&mut self) {
-        let (left, right) = self.queues.split_at_mut(1);
-
-        let (current, next) = if self.cur == 0 {
-            (&mut left[0], &mut right[0])
-        } else {
-            (&mut right[0], &mut left[0])
-        };
-
-        next.force_merge_from(current);
-    }
 }
 
 pub struct DualPQShared {
@@ -551,12 +394,6 @@ impl DualPQShared {
         Arc::clone(&self.queues[i])
     }
 
-    #[inline]
-    pub fn next(&self) -> Arc<Mutex<BatchPQ>> {
-        let i = self.cur.load(Ordering::Relaxed) ^ 1;
-        Arc::clone(&self.queues[i & 1])
-    }
-
     /// Flip di iterazione (il coordinatore lo invoca una sola volta a fine iterazione).
     pub fn flip(&self) {
         let old = self.cur.load(Ordering::Relaxed) & 1;
@@ -565,79 +402,66 @@ impl DualPQShared {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct IterStats {
+    pub total_error: usize,
+    pub max_error: usize,
+    pub active_nodes: usize,
+    pub work_done: usize,
+}
+
+fn add_iter_stats(
+    iter_stats: &Mutex<Vec<IterStats>>,
+    iter: usize,
+    update: impl FnOnce(&mut IterStats),
+) {
+    let mut stats = iter_stats.lock();
+    if stats.len() < iter {
+        stats.resize_with(iter, IterStats::default);
+    }
+    update(&mut stats[iter - 1]);
+}
+
+pub struct RunResult {
+    pub coreness: Vec<u32>,
+    pub iterations: usize,
+    pub edges_processed: usize,
+    pub elapsed: Duration,
+    pub iter_stats: Vec<IterStats>,
+}
+
 pub struct Graph {
     pub num_nodes: usize,
     pub offsets: Vec<usize>,
     pub neighbors: Vec<usize>,
     pub avg_deg: usize,
-    pub max_deg: usize,
 }
 impl Graph {
-    pub fn parse_file(path: &str) -> Self {
-        let file = BufReader::new(File::open(path).expect("File inesistente"));
-        let mut edges = vec![];
-        let mut max_node = 0;
-
-        for line in file.lines() {
-            let line = line.unwrap();
-            if line.starts_with('#') || line.trim().is_empty() {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            let u: usize = parts.next().unwrap().parse().unwrap();
-            let v: usize = parts.next().unwrap().parse().unwrap();
-            max_node = max_node.max(u).max(v);
-            edges.push((u, v));
-            edges.push((v, u));
-        }
-
-        let num_nodes = max_node + 1;
-        let mut degree = vec![0; num_nodes];
-        for &(u, _) in &edges {
-            degree[u] += 1;
-        }
-
-        let mut offsets = vec![0; num_nodes + 1];
-        let mut max_deg = 0;
-        for i in 0..num_nodes {
-            offsets[i + 1] = offsets[i] + degree[i];
-            max_deg = max_deg.max(degree[i]);
-        }
-
-        let mut neighbors = vec![0; offsets[num_nodes]];
-        let mut fill = vec![0; num_nodes];
-        for i in 0..num_nodes {
-            fill[i] = offsets[i];
-        }
-
-        for &(u, v) in &edges {
-            neighbors[fill[u]] = v;
-            fill[u] += 1;
-        }
+    pub fn from_csr((offsets, neighbors): (Vec<usize>, Vec<usize>)) -> Self {
+        let num_nodes = offsets.len() - 1;
 
         //calcolo il grado medio
+        let avg_deg = if num_nodes > 0 {
+            neighbors.len() / num_nodes
+        } else {
+            0
+        };
 
         Graph {
             num_nodes,
             offsets,
             neighbors,
-            max_deg: max_deg,
-            avg_deg: edges.len() / num_nodes,
+            avg_deg,
         }
     }
 
-    #[inline(always)]
-    pub fn neighbors_of(&self, u: usize) -> &[usize] {
-        let (s, e) = (self.offsets[u], self.offsets[u + 1]);
-        &self.neighbors[s..e]
-    }
-
-    #[inline(always)]
-    pub fn degree_of(&self, u: usize) -> usize {
-        self.offsets[u + 1] - self.offsets[u]
-    }
-
-    pub fn fastk(&self, num_threads: usize, chunk_size: usize) -> Vec<u32> {
+    pub fn run(
+        &self,
+        num_threads: usize,
+        chunk_size: usize,
+        pin: PinMode,
+        reference: Option<&[u32]>,
+    ) -> RunResult {
         // Parametri
         let batch_budget = BatchBudget {
             min_nodes: 1,
@@ -665,8 +489,12 @@ impl Graph {
 
         let edges_processed = Arc::new(AtomicUsize::new(0));
 
+        let iter_stats = Mutex::new(Vec::new());
+        let iter_stats_ref = &iter_stats;
+
         let start = Instant::now();
-        thread::scope(|scope| {
+        let iterations = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(num_threads);
             for tid in 0..num_threads {
                 let info = Arc::clone(&info);
                 let dual = Arc::clone(&dual);
@@ -678,8 +506,8 @@ impl Graph {
                 let current_priority = Arc::clone(&current_priority);
                 let threads_working = Arc::clone(&threads_working);
                 let edges_processed = Arc::clone(&edges_processed);
-                scope.spawn(move || {
-                    thread_routine(
+                handles.push(scope.spawn(move || match reference {
+                    None => thread_routine(
                         tid,
                         info,
                         dual,
@@ -693,51 +521,102 @@ impl Graph {
                         threads_working,
                         edges_processed,
                         num_threads,
-                    )
-                });
+                        pin,
+                    ),
+                    Some(reference) => thread_routine_measure(
+                        tid,
+                        info,
+                        dual,
+                        phase_barrier,
+                        offsets,
+                        neighbors,
+                        end_iteration,
+                        terminate,
+                        current_priority,
+                        batch_budget,
+                        threads_working,
+                        edges_processed,
+                        num_threads,
+                        pin,
+                        reference,
+                        iter_stats_ref,
+                    ),
+                }));
             }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .max()
+                .unwrap_or(0)
         });
-        println!(
-            "Elaborati {} archi in totale in {:?}",
-            edges_processed.load(Ordering::Relaxed) as f64 / self.offsets[self.num_nodes] as f64,
-            start.elapsed()
-        );
-        return (0..self.num_nodes)
-            .map(|u| estab::estimate(info.load_estab(u, Ordering::Relaxed)))
-            .collect();
+        let elapsed = start.elapsed();
+
+        RunResult {
+            coreness: (0..self.num_nodes)
+                .map(|u| estab::estimate(info.load_estab(u, Ordering::Relaxed)))
+                .collect(),
+            iterations,
+            edges_processed: edges_processed.load(Ordering::Relaxed),
+            elapsed,
+            iter_stats: iter_stats.into_inner(),
+        }
     }
 }
 
-fn main() -> std::io::Result<()> {
-    // gestione argomenti passati da linea di comando: in_file (file da parsare) e out_file (file su cui scrivere la coreness dei nodi)
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 || args.len() > 5 {
-        println!("2 argomenti: file di input e file in cui scrivere, -t opzionale per settare il numero di thread");
-        return Ok(());
-    }
-    let in_file = &args[1];
-    let out_file = &args[2];
-    let mut num_threads = 6;
-    if args.len() == 5 {
-        if args[3] == "-t" {
-            num_threads = args[4].parse().unwrap_or(6);
-        } else {
-            return Ok(());
+fn main() -> ExitCode {
+    match run(parse_args()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("errore: {}", e);
+            ExitCode::FAILURE
         }
     }
-    let mut start = Instant::now();
-    let graph = Graph::parse_file(in_file);
+}
 
-    println!("Per parsare il file: {:?}", start.elapsed());
-    start = Instant::now();
-    let core = graph.fastk(num_threads, 256);
+fn run(args: Args) -> io::Result<()> {
+    let graph = Graph::from_csr(read_binary_csr(&args.graph)?);
+    let name = graph_name(&args.graph);
+    let num_arcs = graph.offsets[graph.num_nodes];
+
+    let result = graph.run(args.threads, BATCH_SIZE, args.pin, None);
     println!(
-        "Per calcolare coreness con threads in {:?}",
-        start.elapsed()
+        "FASTERK_{},{},{},{},{},{:.6},{},{:.2},{},{},{}",
+        args.pin.label(),
+        name,
+        graph.num_nodes,
+        num_arcs,
+        args.threads,
+        result.elapsed.as_secs_f64(),
+        result.iterations,
+        result.edges_processed as f64 / num_arcs as f64,
+        0,
+        BATCH_SIZE,
+        args.threads * TARGET_BATCHES_PER_THREAD
     );
-    write_to_file(&out_file, core)?;
-    // scrittura valori di coreness dei nodi
 
+    if let Some(path) = &args.measure {
+        let measured = graph.run(args.threads, BATCH_SIZE, args.pin, Some(&result.coreness));
+        let mut out = create_measure_file(path)?;
+        for (i, stats) in measured.iter_stats.iter().enumerate() {
+            writeln!(
+                out,
+                "fasterk,{},{},{},{},{},{},{},{}",
+                name,
+                graph.num_nodes,
+                num_arcs,
+                i + 1,
+                stats.total_error,
+                stats.max_error,
+                stats.active_nodes,
+                stats.work_done
+            )?;
+        }
+        out.flush()?;
+    }
+
+    if let Some(path) = &args.output {
+        write_coreness(path, &result.coreness)?;
+    }
     Ok(())
 }
 
@@ -756,18 +635,19 @@ pub fn thread_routine(
     threads_working: Arc<AtomicUsize>,
     edges_processed: Arc<AtomicUsize>,
     num_threads: usize,
-) {
+    pin: PinMode,
+) -> usize {
+    pin_current_thread(pin, tid);
+
     //=================================================================
     // inizializzo coda dual locale
     let mut local_queue = DualPQLocal::new(batch_budget);
     let mut count: Vec<u32> = vec![0; 1024];
 
-    let target_batches_per_subiteration = num_threads * 10;
+    let target_batches_per_subiteration = num_threads * TARGET_BATCHES_PER_THREAD;
 
     // prefilling disgiunto per owner: nessuna barriera necessaria
     // ogni thread si prende una parte in base al proprio tid
-
-    let start_t = Instant::now();
 
     let n = info.num_nodes;
     let chunk = (n + num_threads - 1) / num_threads;
@@ -781,7 +661,6 @@ pub fn thread_routine(
 
         if deg > 1 {
             info.set_degree(u, deg);
-            info.set_in_queue(u, true);
             info.set_last_update(u, 1);
             local_queue
                 .current_mut()
@@ -821,7 +700,6 @@ pub fn thread_routine(
     // se un nodo deve essere reinserito in coda, lo inserisco in next se è già stato processato in questa iterazione
     // oppure se la sua stima è minore di current_prio (quindi non verrà processato in questa sottoiterazione)
 
-    let counter: &mut usize = &mut 0;
     let mut edges = 0;
 
     // pop da coda locale e condivisa
@@ -855,8 +733,6 @@ pub fn thread_routine(
                         &mut activated,
                         &mut temp,
                         prio,
-                        counter,
-                        tid,
                     );
                     for (u, est) in activated.drain(..) {
                         let deg = info.degree_of(u) as usize;
@@ -887,8 +763,6 @@ pub fn thread_routine(
                             &mut activated,
                             &mut temp,
                             prio,
-                            counter,
-                            tid,
                         );
                     }
                 } else {
@@ -944,22 +818,249 @@ pub fn thread_routine(
         }
         phase_barrier.wait(); // barrier fine iterazione
         if terminate.load(Ordering::Relaxed) {
-            if last_worker {
-                println!("Terminato in {} iterazioni", iter);
-            }
             break;
         }
     }
 
-    println!(
-        "Thread {} ha finito in {:?}, ricalcoli: {}, archi processati: {}",
-        tid,
-        start_t.elapsed(),
-        counter,
-        edges as f64 / (offsets[offsets.len() - 1] as f64)
-    );
+    edges_processed.fetch_add(edges, Ordering::Relaxed);
+
+    iter
+}
+
+#[inline(always)]
+pub fn thread_routine_measure(
+    tid: usize,
+    info: Arc<InfoStore>,
+    dual: Arc<DualPQShared>,
+    phase_barrier: Arc<Barrier>,
+    offsets: &[usize],
+    neighbors: &[usize],
+    end_iteration: Arc<AtomicBool>,
+    terminate: Arc<AtomicBool>,
+    current_priority: Arc<AtomicUsize>,
+    batch_budget: BatchBudget,
+    threads_working: Arc<AtomicUsize>,
+    edges_processed: Arc<AtomicUsize>,
+    num_threads: usize,
+    pin: PinMode,
+    reference: &[u32],
+    iter_stats: &Mutex<Vec<IterStats>>,
+) -> usize {
+    pin_current_thread(pin, tid);
+
+    //=================================================================
+    // inizializzo coda dual locale
+    let mut local_queue = DualPQLocal::new(batch_budget);
+    let mut count: Vec<u32> = vec![0; 1024];
+
+    let target_batches_per_subiteration = num_threads * TARGET_BATCHES_PER_THREAD;
+
+    // prefilling disgiunto per owner: nessuna barriera necessaria
+    // ogni thread si prende una parte in base al proprio tid
+
+    let n = info.num_nodes;
+    let chunk = (n + num_threads - 1) / num_threads;
+    let start = tid * chunk;
+    let end = (start + chunk).min(n);
+
+    for u in start..end {
+        let deg = (offsets[u + 1] - offsets[u]) as u32;
+        // inizializzo estimate e stability
+        info.store_estab(u, (deg, -1 as i32));
+
+        if deg > 1 {
+            info.set_degree(u, deg);
+            info.set_last_update(u, 1);
+            local_queue
+                .current_mut()
+                .push_node(deg as usize, u, info.degree_of(u) as usize);
+        } else {
+            info.set_degree(u, deg);
+        }
+    }
+
+    {
+        let cur = dual.current();
+        let mut q = cur.lock();
+        q.force_merge_from(local_queue.current_mut());
+        let last_worker = threads_working.fetch_sub(1, Ordering::Relaxed) == 1;
+        if last_worker {
+            threads_working.store(num_threads, Ordering::Relaxed);
+            current_priority.store(
+                q.estimate_cutoff(target_batches_per_subiteration),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    phase_barrier.wait(); // barrier inizio iterazioni
+
+    //===============================================================
+    //==================INIZIO PROTOCOLLO==================
+    //===============================================================
+
+    let mut activated: Vec<(usize, u32)> = Vec::with_capacity(1024);
+    let mut temp: Vec<(usize, u32)> = Vec::with_capacity(1024);
+
+    let mut iter = 0;
+
+    let mut prio_range: (usize, usize) = (0, 0);
+    // (old_prio, current_prio)
+    // se un nodo deve essere reinserito in coda, lo inserisco in next se è già stato processato in questa iterazione
+    // oppure se la sua stima è minore di current_prio (quindi non verrà processato in questa sottoiterazione)
+
+    let mut edges = 0;
+
+    // pop da coda locale e condivisa
+    // elaborazione nodi
+    // reinserimento nodi attivati in coda locale next
+    // merge in coda condivisa di next se necessario
+    // ultimo thread setta current_priority e end_iteration
+
+    // se end_iteration tutti fanno merge_to_next, flip locale e merge in coda condivisa
+    // l'ultimo thread fa flip condiviso e setta terminate se next è vuota
+
+    let mut last_subiter;
+    loop {
+        iter += 1;
+
+        let mut total_error = 0;
+        let mut max_error = 0;
+        for u in start..end {
+            let error = estab::estimate(info.load_estab(u, Ordering::Relaxed))
+                .abs_diff(reference[u]) as usize;
+            total_error += error;
+            max_error = max_error.max(error);
+        }
+        add_iter_stats(iter_stats, iter, |stats| {
+            stats.total_error += total_error;
+            stats.max_error = stats.max_error.max(max_error);
+        });
+        phase_barrier.wait();
+
+        let mut active_nodes = 0;
+        let mut work_done = 0;
+
+        loop {
+            prio_range.0 = prio_range.1;
+            prio_range.1 = current_priority.load(Ordering::Relaxed);
+            last_subiter = end_iteration.load(Ordering::Relaxed);
+
+            let prio = prio_range.1;
+            while let Some(batch) = local_queue.current_mut().pop_batch(prio) {
+                edges += batch.edges;
+                active_nodes += batch.len();
+                work_done += batch.edges;
+                for &u in batch.nodes.iter() {
+                    info.set_last_update(u, iter);
+                    compute_index(
+                        u,
+                        &info,
+                        offsets,
+                        neighbors,
+                        &mut count,
+                        &mut activated,
+                        &mut temp,
+                        prio,
+                    );
+                    for (u, est) in activated.drain(..) {
+                        let deg = info.degree_of(u) as usize;
+                        if iter == info.get_info(u).0.last_update as usize {
+                            // è già stato processato in questa iterazione
+                            local_queue.next_mut().push_node(est as usize, u, deg);
+                        } else {
+                            local_queue.current_mut().push_node(est as usize, u, deg);
+                        }
+                    }
+                }
+            }
+
+            loop {
+                if let Some(batch) = {
+                    let cur = dual.current();
+                    let mut q = cur.lock();
+                    q.pop_batch(prio)
+                } {
+                    edges += batch.edges;
+                    active_nodes += batch.len();
+                    work_done += batch.edges;
+                    for &u in batch.nodes.iter() {
+                        compute_index(
+                            u,
+                            &info,
+                            offsets,
+                            neighbors,
+                            &mut count,
+                            &mut activated,
+                            &mut temp,
+                            prio,
+                        );
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            for (u, est) in activated.drain(..) {
+                let deg = info.degree_of(u) as usize;
+                info.set_last_update(u, iter);
+
+                local_queue.next_mut().push_node(est as usize, u, deg);
+            }
+
+            let last_worker = threads_working.fetch_sub(1, Ordering::Relaxed) == 1;
+            if last_worker {
+                let cur = dual.current();
+                let cur_q = cur.lock();
+                if cur_q.is_empty() {
+                    dual.flip();
+                    end_iteration.store(true, Ordering::Relaxed);
+                }
+                let p = cur_q.estimate_cutoff(target_batches_per_subiteration);
+                current_priority.store(p, Ordering::Relaxed);
+
+                threads_working.store(num_threads, Ordering::Relaxed);
+            }
+
+            phase_barrier.wait(); // barrier fine sottoiterazione
+
+            if last_subiter {
+                break;
+            }
+        }
+        add_iter_stats(iter_stats, iter, |stats| {
+            stats.active_nodes += active_nodes;
+            stats.work_done += work_done;
+        });
+
+        local_queue.flip();
+        {
+            let q = dual.current();
+            let mut q_lock = q.lock();
+            q_lock.force_merge_from(local_queue.current_mut());
+        }
+
+        let last_worker = threads_working.fetch_sub(1, Ordering::Relaxed) == 1;
+        if last_worker {
+            let q = dual.current();
+            let q_lock = q.lock();
+            end_iteration.store(false, Ordering::Relaxed);
+            if q_lock.is_empty() {
+                terminate.store(true, Ordering::Relaxed);
+            }
+            let p = q_lock.estimate_cutoff(target_batches_per_subiteration);
+            current_priority.store(p, Ordering::Relaxed);
+            threads_working.store(num_threads, Ordering::Relaxed);
+        }
+        phase_barrier.wait(); // barrier fine iterazione
+        if terminate.load(Ordering::Relaxed) {
+            break;
+        }
+    }
 
     edges_processed.fetch_add(edges, Ordering::Relaxed);
+
+    iter
 }
 
 #[inline(always)]
@@ -972,8 +1073,6 @@ pub fn compute_index(
     activated: &mut Vec<(usize, u32)>,
     temp: &mut Vec<(usize, u32)>,
     current_prio: usize,
-    counter: &mut usize,
-    tid: usize,
 ) {
     let estab = nodes.load_estab(u, Ordering::SeqCst);
     let old_stab = estab::stability(estab);
@@ -1037,8 +1136,6 @@ pub fn compute_index(
             activated,
             temp,
             current_prio,
-            counter,
-            tid,
         );
         return;
     }

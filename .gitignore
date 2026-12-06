@@ -1,7 +1,11 @@
 /target
-/*.txt
-/*.csv
-/*.png
-/*.jpg
-/*.dot
-/results
+
+.venv/
+__pycache__/
+
+/graphs/*
+!/graphs/p2p-Gnutella08.txt
+/binary_graphs/*
+!/binary_graphs/p2p-Gnutella08.bin
+
+/notes.md
