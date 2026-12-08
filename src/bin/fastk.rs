@@ -104,9 +104,12 @@ impl Graph {
 
         let mut inmap: Vec<Node> = (0..num_nodes).map(|id| Node::new(id)).collect();
         for id in 0..num_nodes {
-            let start = offsets[id];
-            let end = offsets[id + 1];
-            inmap[id].neighbors = all_neighbors[start..end].to_vec();
+            let start = offsets[id] as usize;
+            let end = offsets[id + 1] as usize;
+            inmap[id].neighbors = all_neighbors[start..end]
+                .iter()
+                .map(|&v| v as usize)
+                .collect();
             inmap[id].coreness = inmap[id].neighbors.len();
         }
 
